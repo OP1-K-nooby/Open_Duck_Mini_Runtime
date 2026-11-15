@@ -110,7 +110,7 @@
       # which needs binfmt there: boot.binfmt.emulatedSystems = [ "aarch64-linux" ].
       mkNode = name: _: { config, ... }: {
         deployment = {
-          targetHost = "${name}.local";
+          targetHost = config.duck.deployHost;
           targetUser = config.duck.user;
           buildOnTarget = false;
           tags = [ "duck" ];
@@ -216,7 +216,9 @@
             } ''
             if [ -d ${self}/tests ]; then
               cp -r ${self}/tests tests
-              chmod -R u+w tests
+              # tests of the scripts' pure helpers import them from ../scripts
+              cp -r ${self}/scripts scripts
+              chmod -R u+w tests scripts
               python -m pytest -q -p no:cacheprovider tests
             else
               echo "No ./tests directory; nothing to run."
@@ -235,7 +237,8 @@
         // { rpi = self.nixosConfigurations.canard; };
 
       # The same ducks, as a colmena hive: `colmena apply --on canard`.
-      # Deploys over SSH to <name>.local as its duck.user (`canard` unless the
+      # Deploys over SSH to its duck.deployHost (<name>.local unless the duck
+      # says otherwise) as its duck.user (`canard` unless the
       # duck says otherwise), which is a wheel member with passwordless sudo on the image.
       colmenaHive = colmena.lib.makeHive ({
         meta = {

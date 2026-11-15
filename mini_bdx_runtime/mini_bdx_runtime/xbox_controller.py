@@ -9,7 +9,9 @@ import pygame
 from mini_bdx_runtime.buttons import Buttons
 
 X_RANGE = [-0.15, 0.15]
-Y_RANGE = [-0.2, 0.2]
+# Sideways slower than forward: no policy ever stepped sideways faster than
+# ~0.13 m/s, and training now draws +-0.1 (Open_Duck_Playground run14).
+Y_RANGE = [-0.1, 0.1]
 YAW_RANGE = [-1.0, 1.0]
 
 # rads
@@ -17,6 +19,12 @@ NECK_PITCH_RANGE = [-0.34, 1.1]
 HEAD_PITCH_RANGE = [-0.78, 0.3]
 HEAD_YAW_RANGE = [-0.5, 0.5]
 HEAD_ROLL_RANGE = [-0.5, 0.5]
+
+# The head commands the policy trains on, rad (neck_pitch, head_pitch, head_yaw:
+# Open_Duck_Playground's robots/canard.toml [commands]).
+NECK_PITCH_COMMAND = (-0.34, 1.1)
+HEAD_PITCH_COMMAND = (-0.78, 0.78)
+HEAD_YAW_COMMAND = (-1.5, 1.5)
 
 # Raw pygame (SDL evdev backend) axis/button indices per controller family.
 # Buttons are named after their Xbox position (A = bottom face button, ...).
@@ -34,10 +42,52 @@ LAYOUTS: dict[str, dict[str, dict[str, int]]] = {
 
 # Trigger readings below this are treated as fully released.
 TRIGGER_DEADZONE = 0.1
+# Stick readings below this are treated as centred: canard's right stick rests
+# at 0.03-0.04, which the policy takes for a slow turn and steps to. The range
+# past it is rescaled, so a full push is still 1.
+STICK_DEADZONE = 0.08
+# Walk commands (vx, vy m/s, yaw rad/s) below these are zero, as in training
+# (Open_Duck_Playground e56235b): the policy never saw a smaller one.
+COMMAND_DEADZONE = (0.02, 0.02, 0.1)
 # Decimal places commands and triggers are rounded to.
 ROUND_DECIMALS = 3
 # The worker only keeps the most recent command.
 CMD_QUEUE_SIZE = 1
+
+
+def stick(v: float) -> float:
+    if abs(v) <= STICK_DEADZONE:
+        return 0.0
+    return float(np.sign(v)) * (abs(v) - STICK_DEADZONE) / (1 - STICK_DEADZONE)
+
+
+def walk_command(l_y: float, l_x: float, r_x: float) -> tuple[float, float, float]:
+    """Sticks (deadzoned, -1..1) to (vx, vy, yaw rate)."""
+    cmd = []
+    for v, (lo, hi), dz in zip((l_y, l_x, r_x), (X_RANGE, Y_RANGE, YAW_RANGE), COMMAND_DEADZONE):
+        v = v * (abs(hi) if v >= 0 else abs(lo))
+        cmd.append(0.0 if abs(v) < dz else v)
+    return tuple(cmd)
+
+
+def trigger_yaw(left_trigger: float, right_trigger: float) -> float:
+    """L2 turns left, R2 right: the body's yaw input to walk_command, -1..1."""
+    return float(left_trigger) - float(right_trigger)
+
+
+def head_command(r_y: float, r_x: float, head_range: float) -> tuple[float, float, float, float]:
+    """Right stick (deadzoned, -1..1, up and left positive) to (neck_pitch,
+    head_pitch, head_yaw, head_roll) rad. Pitch moves the neck and the head
+    together, reaching both stops at a full push. head_range scales it to the
+    share of the range the model trained on; 0 keeps the head still."""
+    neck_lo, neck_hi = NECK_PITCH_COMMAND
+    pitch_lo, pitch_hi = HEAD_PITCH_COMMAND
+    yaw_lo, yaw_hi = HEAD_YAW_COMMAND
+    up = r_y >= 0
+    neck = abs(r_y) * (neck_hi if up else neck_lo)
+    pitch = abs(r_y) * (pitch_hi if up else pitch_lo)
+    yaw = abs(r_x) * (yaw_hi if r_x >= 0 else yaw_lo)
+    return (neck * head_range, pitch * head_range, yaw * head_range, 0.0)
 
 
 def detect_layout(joystick_name: str) -> str:
@@ -52,10 +102,10 @@ def detect_layout(joystick_name: str) -> str:
 
 
 class XBoxController:
-    def __init__(self, command_freq: float, only_head_control: bool = False) -> None:
+    def __init__(self, command_freq: float, only_head_control: bool = False, head_range: float = 0.0) -> None:
         self.command_freq = command_freq
-        self.head_control_mode = only_head_control
         self.only_head_control = only_head_control
+        self.head_range = head_range
 
         self.last_commands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         self.last_left_trigger = 0.0
@@ -151,9 +201,10 @@ class XBoxController:
         axes = self.layout["axes"]
         buttons = self.layout["buttons"]
 
-        l_x = -1 * self.p1.get_axis(axes["lx"])
-        l_y = -1 * self.p1.get_axis(axes["ly"])
-        r_x = -1 * self.p1.get_axis(axes["rx"])
+        l_x = -stick(self.p1.get_axis(axes["lx"]))
+        l_y = -stick(self.p1.get_axis(axes["ly"]))
+        r_x = -stick(self.p1.get_axis(axes["rx"]))
+        r_y = -stick(self.p1.get_axis(axes["ry"]))
 
         right_trigger = np.around((self.p1.get_axis(axes["rt"]) + 1) / 2, ROUND_DECIMALS)
         left_trigger = np.around((self.p1.get_axis(axes["lt"]) + 1) / 2, ROUND_DECIMALS)
@@ -163,28 +214,15 @@ class XBoxController:
         if right_trigger < TRIGGER_DEADZONE:
             right_trigger = 0
 
-        if not self.head_control_mode:
-            lin_vel_y = l_x
-            lin_vel_x = l_y
-            ang_vel = r_x
-            if lin_vel_x >= 0:
-                lin_vel_x *= np.abs(X_RANGE[1])
-            else:
-                lin_vel_x *= np.abs(X_RANGE[0])
-
-            if lin_vel_y >= 0:
-                lin_vel_y *= np.abs(Y_RANGE[1])
-            else:
-                lin_vel_y *= np.abs(Y_RANGE[0])
-
-            if ang_vel >= 0:
-                ang_vel *= np.abs(YAW_RANGE[1])
-            else:
-                ang_vel *= np.abs(YAW_RANGE[0])
-
-            last_commands[0] = lin_vel_x
-            last_commands[1] = lin_vel_y
-            last_commands[2] = ang_vel
+        if not self.only_head_control:
+            # Triangle held hands the triggers to the antennas.
+            antennas = self.p1.get_button(buttons["Y"])
+            yaw = 0.0 if antennas else trigger_yaw(left_trigger, right_trigger)
+            last_commands[0:3] = walk_command(l_y, l_x, yaw)
+            last_commands[3:7] = head_command(r_y, r_x, self.head_range)
+            if not antennas:
+                left_trigger = 0
+                right_trigger = 0
         else:
             last_commands[0] = 0.0
             last_commands[1] = 0.0
@@ -228,8 +266,6 @@ class XBoxController:
 
                 if self.p1.get_button(buttons["Y"]):
                     self.Y_pressed = True
-                    if not self.only_head_control:
-                        self.head_control_mode = not self.head_control_mode
 
                 if self.p1.get_button(buttons["LB"]):
                     self.LB_pressed = True

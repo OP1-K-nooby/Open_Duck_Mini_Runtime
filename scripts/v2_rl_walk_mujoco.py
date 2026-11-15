@@ -10,14 +10,18 @@ sys.modules["pkg_resources"] = None
 
 import numpy as np
 from mini_bdx_runtime.antennas import Antennas
+from mini_bdx_runtime.command_ramp import HEAD_SLEW_RATES, CommandRamp
 from mini_bdx_runtime.duck_config import DuckConfig
 from mini_bdx_runtime.eyes import Eyes
 from mini_bdx_runtime.feet_contacts import FeetContacts
 from mini_bdx_runtime.onnx_infer import OnnxInfer
+from mini_bdx_runtime.parallel_reads import ParallelReads
 from mini_bdx_runtime.poly_reference_motion import PolyReferenceMotion
 from mini_bdx_runtime.projector import Projector
 from mini_bdx_runtime.raw_imu import Imu
 from mini_bdx_runtime.rl_utils import LowPassActionFilter, make_action_dict
+from mini_bdx_runtime.feetech_bus import HealthPoller
+from mini_bdx_runtime.pi_power import PiPower, decode_throttled
 from mini_bdx_runtime.rustypot_position_hwi import HWI
 from mini_bdx_runtime.sounds import Sounds
 from mini_bdx_runtime.telemetry import TelemetryWriter
@@ -47,6 +51,14 @@ OBS_LAYOUT = [
 OBS_SIZE = sum(size for _, size in OBS_LAYOUT)
 # Scale applied to joint velocities in the observation vector.
 DOF_VEL_OBS_SCALE = 0.05
+# Servo temperature, voltage and error bits are read one per step, each about
+# once a second (feetech_bus.HealthPoller); a servo this hot gets a warning
+# (the STS3215 drops its torque at 70: canard's right knee did, 2026-10-21).
+HEALTH_POLL_STEPS = 50
+SERVO_HOT_C = 60
+# The Pi's throttled state (pi_power.py), read once a second at this step of
+# HEALTH_POLL_STEPS, one no servo register is read at.
+PI_POWER_PHASE = HEALTH_POLL_STEPS - 1
 
 # Control defaults.
 DEFAULT_PID = (30, 0, 0)
@@ -101,6 +113,10 @@ class RLWalk:
         max_motor_velocity: float = DEFAULT_MAX_MOTOR_VELOCITY,
         telemetry_dir: str | None = None,
         zero_gyro_yaw: bool = False,
+        imu_mode: str = "ndof",
+        gyro_bandwidth: float | None = None,
+        imu_thread: bool = False,
+        head_range: float = 0.0,
     ) -> None:
         self.duck_config = DuckConfig(config_json_path=duck_config_path)
 
@@ -117,6 +133,10 @@ class RLWalk:
         # torso's yaw wobble is fed by the policy's own reaction to it.
         self.zero_gyro_yaw = zero_gyro_yaw
         self.last_gyro = np.zeros(3)  # as measured, for telemetry
+        self.last_imu_age = 0.0  # s, the sample's age when the policy got it
+        self.imu_thread = imu_thread
+        self.imu_mode = imu_mode
+        self.gyro_bandwidth = gyro_bandwidth
 
         # Control
         self.control_freq = control_freq
@@ -138,6 +158,12 @@ class RLWalk:
             )
 
         self.hwi = HWI(self.duck_config, serial_port)
+        self.health = HealthPoller(self.hwi.io, list(self.hwi.joints.values()), every=HEALTH_POLL_STEPS)
+        self.hot_servos: set[str] = set()
+        self.pi_power = PiPower()
+        self.pi_throttled: int | None = None
+        self.pi_temp: float | None = None
+        self.health_steps = 0
 
         self.start()
 
@@ -145,7 +171,20 @@ class RLWalk:
             sampling_freq=int(self.control_freq),
             orientation=self.duck_config.imu_orientation,
             calibration = self.duck_config.imu_calib,
+            mode=self.imu_mode,
+            gyro_bandwidth_hz=self.gyro_bandwidth,
+            # read when the observation is built: a worker's sample was
+            # 19.5 ms old in the median (canard, 2026-10-24)
+            synchronous=not self.imu_thread,
         )
+
+        # the servos read on a worker thread while this one reads the IMU,
+        # positions and speeds in one sync read if it reads what rustypot does
+        self.reads = ParallelReads()
+        self.combined_servo_read = self.hwi.combined_read_agrees()
+        if not self.combined_servo_read:
+            print("Servo positions and speeds read separately: the combined read disagrees")
+        self.last_reads_s = (0.0, 0.0)  # s from the reads' start to the servos', the IMU's end
 
         self.feet_contacts = FeetContacts()
 
@@ -164,6 +203,10 @@ class RLWalk:
         self.prev_motor_targets = np.array(self.init_pos.copy())
 
         self.last_commands = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        # The sticks' walk command, slewed: a sharp stop tipped canard back.
+        self.command_ramp = CommandRamp(1 / self.control_freq)
+        self.head_ramp = CommandRamp(1 / self.control_freq, rates=HEAD_SLEW_RATES, deadzone=(0.0,) * 4)
+        self.head_range = head_range
 
         self.paused = self.duck_config.start_paused
 
@@ -177,7 +220,7 @@ class RLWalk:
 
         self.command_freq = COMMAND_FREQ
         if self.commands:
-            self.xbox_controller = XBoxController(self.command_freq)
+            self.xbox_controller = XBoxController(self.command_freq, head_range=self.head_range)
 
         # Reference motion, but we only really need the length of one phase
         # TODO
@@ -199,22 +242,17 @@ class RLWalk:
         if self.duck_config.antennas:
             self.antennas = Antennas()
 
+    def read_servos(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """(rad, rad/s) or Nones."""
+        ignore = ["left_antenna", "right_antenna"]
+        if self.combined_servo_read:
+            read = self.hwi.get_present_positions_and_velocities(ignore=ignore)
+            return read if read is not None else (None, None)
+        return self.hwi.get_present_positions(ignore=ignore), self.hwi.get_present_velocities(ignore=ignore)
+
     def get_obs(self) -> np.ndarray | None:
-        imu_data = self.imu.get_data()
-
-        dof_pos = self.hwi.get_present_positions(
-            ignore=[
-                "left_antenna",
-                "right_antenna",
-            ]
-        )  # rad
-
-        dof_vel = self.hwi.get_present_velocities(
-            ignore=[
-                "left_antenna",
-                "right_antenna",
-            ]
-        )  # rad/s
+        (dof_pos, dof_vel), imu_data = self.reads.read(self.read_servos, self.imu.get_data)
+        self.last_reads_s = (self.reads.servos_done - self.reads.started, self.reads.imu_done - self.reads.started)
 
         if dof_pos is None or dof_vel is None:
             return None
@@ -232,6 +270,7 @@ class RLWalk:
 
         gyro = np.array(imu_data["gyro"], dtype=np.float64)
         self.last_gyro = gyro.copy()
+        self.last_imu_age = time.time() - imu_data["t"]
         if self.zero_gyro_yaw:
             gyro[2] = 0.0
 
@@ -298,6 +337,44 @@ class RLWalk:
         self.imu.rejected_samples = 0
         self.reset_stats()
 
+    def poll_health(self) -> None:
+        """One of the servos' health registers a step, the Pi's supply once a
+        second; warn once when a servo runs hot or the Pi saw an undervoltage."""
+        if self.health_steps % HEALTH_POLL_STEPS == PI_POWER_PHASE:
+            self.poll_pi_power()
+        self.health_steps += 1
+        try:
+            self.health.step()
+        except Exception as e:
+            print("[servos]: health read failed:", e)
+            return
+        h = self.health.health
+        if h is None:
+            return
+        for joint, temp in zip(self.hwi.joints, h.temperature):
+            if temp >= SERVO_HOT_C and joint not in self.hot_servos:
+                self.hot_servos.add(joint)
+                print(f"[servos]: {joint} at {temp} C")
+            elif temp < SERVO_HOT_C - 5:
+                self.hot_servos.discard(joint)
+
+    def poll_pi_power(self) -> None:
+        bits = self.pi_power.throttled()
+        self.pi_temp = self.pi_power.temperature()
+        if bits is not None and bits != self.pi_throttled:
+            state = [k for k, v in decode_throttled(bits).items() if v]
+            if state:
+                print(f"[pi power]: {hex(bits)} {', '.join(state)}")
+        self.pi_throttled = bits
+
+    def health_telemetry(self) -> dict:
+        pi = {"pi_throttled": self.pi_throttled or 0, "pi_temp": self.pi_temp or 0.0}
+        h = self.health.health
+        if h is None:
+            zeros = np.zeros(self.num_dofs)
+            return {"servo_temp": zeros, "servo_voltage": zeros, "servo_status": zeros, **pi}
+        return {"servo_temp": h.temperature, "servo_voltage": h.voltage, "servo_status": h.status, **pi}
+
     def open_telemetry(self) -> None:
         """Start this walk's recording; tools/sim replay read it back."""
         assert self.telemetry_dir is not None
@@ -316,6 +393,14 @@ class RLWalk:
                 ("took", "f4", ()),  # s spent in the step before sleeping
                 ("marker", "u1", ()),  # RB pressed: something worth a look
                 ("gyro", "f4", (3,)),  # rad/s as measured (obs may hide the yaw)
+                ("imu_age", "f4", ()),  # s, the IMU sample's age when the observation was built
+                ("servo_read_s", "f4", ()),  # s from the reads' start to the servos' read
+                ("imu_read_s", "f4", ()),  # s from the reads' start to the IMU's (in parallel)
+                ("servo_temp", "u1", (self.num_dofs,)),  # deg C, last read (0: not yet)
+                ("servo_voltage", "f4", (self.num_dofs,)),  # V, last read
+                ("servo_status", "u1", (self.num_dofs,)),  # error bits, last read
+                ("pi_throttled", "u4", ()),  # vcgencmd get_throttled's bits, last read
+                ("pi_temp", "f4", ()),  # deg C, the SoC's, last read (0: unread)
             ],
             {
                 "kind": "walk",
@@ -330,6 +415,10 @@ class RLWalk:
                 "max_target_offset": self.max_target_offset,
                 "obs_layout": OBS_LAYOUT,
                 "zero_gyro_yaw": self.zero_gyro_yaw,
+                "imu_mode": self.imu_mode,
+                "imu_thread": self.imu_thread,
+                "combined_servo_read": self.combined_servo_read,
+                "gyro_bandwidth": self.gyro_bandwidth,
             },
         )
         print(f"TELEMETRY {base}.bin")
@@ -368,6 +457,9 @@ class RLWalk:
                     self.last_commands, self.buttons, left_trigger, right_trigger = (
                         self.xbox_controller.get_last_command()
                     )
+                    self.last_commands = list(self.last_commands)
+                    self.last_commands[0:3] = self.command_ramp.step(self.last_commands[0:3])
+                    self.last_commands[3:7] = self.head_ramp.step(self.last_commands[3:7])
                     if self.buttons.dpad_up.triggered:
                         self.phase_frequency_factor_offset += PHASE_FREQ_OFFSET_STEP
                         offset = round(self.phase_frequency_factor_offset, 3)
@@ -393,7 +485,7 @@ class RLWalk:
                         self.antennas.set_position_left(right_trigger)
                         self.antennas.set_position_right(left_trigger)
 
-                    # RB (R1): Y already toggles the sticks to head control.
+                    # RB (R1): marks the telemetry.
                     if self.buttons.RB.triggered and self.telemetry is not None:
                         self.markers += 1
                         mark_next_step = True
@@ -409,6 +501,8 @@ class RLWalk:
                 if self.paused:
                     time.sleep(PAUSE_POLL_S)
                     self.reset_stats()
+                    self.command_ramp.reset()
+                    self.head_ramp.reset()
                     # Nothing reads the servos while paused.
                     self.last_servo_read_t = time.time()
                     continue
@@ -472,6 +566,10 @@ class RLWalk:
                     if time.time() - start_t > FILTER_WARMUP_S:
                         self.motor_targets = filtered_motor_targets
 
+                # Before the limits, as in training: the observed motor_targets
+                # holds the head command, and its steps are speed limited.
+                self.motor_targets[HEAD_JOINT_SLICE] += self.last_commands[3:]
+
                 self.stats_max_action = np.maximum(self.stats_max_action, np.abs(action))
                 self.stats_max_offset = np.maximum(
                     self.stats_max_offset, np.abs(self.motor_targets - self.init_pos)
@@ -492,14 +590,12 @@ class RLWalk:
 
                 self.prev_motor_targets = self.motor_targets.copy()
 
-                head_motor_targets = self.last_commands[3:] + self.motor_targets[HEAD_JOINT_SLICE]
-                self.motor_targets[HEAD_JOINT_SLICE] = head_motor_targets
-
                 action_dict = make_action_dict(
                     self.motor_targets, list(self.hwi.joints.keys())
                 )
 
                 self.hwi.set_position_all(action_dict)
+                self.poll_health()
 
                 i += 1
                 self.stats_steps += 1
@@ -517,6 +613,10 @@ class RLWalk:
                         took=took,
                         marker=mark_next_step,
                         gyro=self.last_gyro,
+                        imu_age=self.last_imu_age,
+                        servo_read_s=self.last_reads_s[0],
+                        imu_read_s=self.last_reads_s[1],
+                        **self.health_telemetry(),
                     )
                     mark_next_step = False
                 if (1 / self.control_freq - took) < 0:
@@ -614,6 +714,26 @@ if __name__ == "__main__":
         help="diagnostic: give the policy a yaw rate of 0 (telemetry keeps the measured one)",
     )
 
+    parser.add_argument(
+        "--imu_mode",
+        choices=("ndof", "amg"),
+        default="ndof",
+        help="the BNO055's: fused, or raw (~30 ms fresher gyro) with --gyro_bandwidth",
+    )
+    parser.add_argument("--gyro_bandwidth", type=float, default=None, help="Hz, raw mode only")
+    parser.add_argument(
+        "--imu_thread",
+        action="store_true",
+        help="take the IMU worker's latest sample (up to a step old) instead of reading it each step",
+    )
+
+    parser.add_argument(
+        "--head_range",
+        type=float,
+        default=0.0,
+        help="share of the head's command range the right stick reaches; 0 for a model never trained on head commands",
+    )
+
     args = parser.parse_args()
     pid = [args.p, args.i, args.d]
 
@@ -634,6 +754,10 @@ if __name__ == "__main__":
         max_motor_velocity=args.max_motor_velocity,
         telemetry_dir=args.telemetry_dir,
         zero_gyro_yaw=args.zero_gyro_yaw,
+        imu_mode=args.imu_mode,
+        gyro_bandwidth=args.gyro_bandwidth,
+        imu_thread=args.imu_thread,
+        head_range=args.head_range,
     )
     print("Done instantiating RLWalk")
     rl_walk.run()

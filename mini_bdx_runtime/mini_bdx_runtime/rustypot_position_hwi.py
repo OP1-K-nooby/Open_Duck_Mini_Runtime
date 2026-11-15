@@ -5,9 +5,12 @@ import numpy as np
 import rustypot
 
 from mini_bdx_runtime.duck_config import DuckConfig
+from mini_bdx_runtime.feetech_bus import FeetechBus, ServoHealth
 
 # Feetech STS3215 serial bus baud rate.
 FEETECH_BAUDRATE = 1_000_000
+# s a servo that doesn't answer may hold the bus (a sync read takes ~2 ms).
+SERIAL_TIMEOUT_S = 0.05
 # Default position-control gains applied to every joint.
 DEFAULT_KP = 32
 DEFAULT_KD = 0
@@ -66,23 +69,26 @@ class HWI:
             "right_ankle": 0,
         }
 
+        # The sim's home, its own mirror image (it was 0.012 rad off in hip roll,
+        # knee and ankle). Policies before run21 were trained on the old one:
+        # 0.006 rad apart at most.
         self.init_pos = {
-            "left_hip_yaw": 0.002,
-            "left_hip_roll": 0.053,
-            "left_hip_pitch": -0.63,
-            "left_knee": 1.368,
-            "left_ankle": -0.784,
+            "left_hip_yaw": 0.0025,
+            "left_hip_roll": 0.059,
+            "left_hip_pitch": -0.6325,
+            "left_knee": 1.3735,
+            "left_ankle": -0.79,
             "neck_pitch": 0.0,
             "head_pitch": 0.0,
             "head_yaw": 0,
             "head_roll": 0,
             # "left_antenna": 0,
             # "right_antenna": 0,
-            "right_hip_yaw": -0.003,
-            "right_hip_roll": -0.065,
-            "right_hip_pitch": 0.635,
-            "right_knee": 1.379,
-            "right_ankle": -0.796,
+            "right_hip_yaw": -0.0025,
+            "right_hip_roll": -0.059,
+            "right_hip_pitch": 0.6325,
+            "right_knee": 1.3735,
+            "right_ankle": -0.79,
         }
 
         self.joints_offsets = self.duck_config.joints_offset
@@ -91,7 +97,7 @@ class HWI:
         self.kds = np.ones(len(self.joints)) * DEFAULT_KD
         self.low_torque_kps = np.ones(len(self.joints)) * LOW_TORQUE_KP
 
-        self.io = rustypot.feetech(usb_port, FEETECH_BAUDRATE)
+        self.io = FeetechBus(rustypot.Sts3215PyController(usb_port, FEETECH_BAUDRATE, SERIAL_TIMEOUT_S))
 
     def set_kps(self, kps) -> None:
         self.kps = kps
@@ -114,6 +120,8 @@ class HWI:
         # nothing jumps toward a stale goal position.
         self.set_position_all(dict(zip(joint_names, start)))
         self.io.set_kps(list(self.joints.values()), self.low_torque_kps)
+        # rustypot 1.x leaves a disabled torque off (0.1.0's goal writes turned it back on)
+        self.io.enable_torque(list(self.joints.values()))
         print("turn on : low KPS set")
 
         steps = int(TURN_ON_RAMP_S * TURN_ON_RAMP_HZ)
@@ -128,6 +136,10 @@ class HWI:
 
     def turn_off(self) -> None:
         self.io.disable_torque(list(self.joints.values()))
+
+    def get_health(self) -> ServoHealth:
+        """Each joint's servo temperature, voltage and error bits, in self.joints' order."""
+        return self.io.read_health(list(self.joints.values()))
 
     def set_position(self, joint_name: str, pos: float) -> None:
         """
@@ -167,6 +179,34 @@ class HWI:
             if joint not in ignore
         ]
         return np.array(np.around(present_positions, ROUND_DECIMALS))
+
+    def get_present_positions_and_velocities(
+        self, ignore: Sequence[str] = ()
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """get_present_positions() and get_present_velocities() in one sync
+        read (rad, rad/s)."""
+        try:
+            positions, velocities = self.io.read_present_position_and_velocity(list(self.joints.values()))
+        except Exception as e:
+            print(e)
+            return None
+        kept = [
+            (pos - self.joints_offsets[joint], vel)
+            for joint, pos, vel in zip(self.joints.keys(), positions, velocities, strict=True)
+            if joint not in ignore
+        ]
+        return (
+            np.array(np.around([p for p, _ in kept], ROUND_DECIMALS)),
+            np.array(np.around([v for _, v in kept], ROUND_DECIMALS)),
+        )
+
+    def combined_read_agrees(self, tolerance: float = 0.005) -> bool:
+        """Whether the one-read positions match rustypot's own conversion (rad)."""
+        separate = self.get_present_positions()
+        combined = self.get_present_positions_and_velocities()
+        if separate is None or combined is None:
+            return False
+        return bool(np.max(np.abs(separate - combined[0])) <= tolerance)
 
     def get_present_velocities(
         self, rad_s: bool = True, ignore: Sequence[str] = ()

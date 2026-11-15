@@ -3,13 +3,15 @@ import struct
 import time
 from dataclasses import dataclass
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from typing import Any
 
 import adafruit_bno055
 import board
 import busio
 import numpy as np
+
+from mini_bdx_runtime.imu_modes import NDOF_MODE, imu_settings
 
 # The sensor reports in its own axes; the walk rotates its readings into the
 # robot's with the configured orientation (see imu_orientation.py). The chip
@@ -64,11 +66,11 @@ class ImuCalibration:
     magnetometer: tuple[int, int, int]
 
 
-def _init_bno055() -> adafruit_bno055.BNO055_I2C:
-    """Create the BNO055 over I2C in NDOF mode, in the sensor's own axes."""
+def _init_bno055(mode: int = NDOF_MODE) -> adafruit_bno055.BNO055_I2C:
+    """Create the BNO055 over I2C in the given mode, in the sensor's own axes."""
     i2c = busio.I2C(board.SCL, board.SDA)
     imu = adafruit_bno055.BNO055_I2C(i2c)
-    imu.mode = adafruit_bno055.NDOF_MODE
+    imu.mode = mode
     imu.axis_remap = AXIS_REMAP_NONE
     return imu
 
@@ -99,14 +101,26 @@ class Imu:
         sampling_freq: int,
         calibration: ImuCalibration | None = None,
         orientation: np.ndarray | None = None,
+        mode: str = "ndof",
+        gyro_bandwidth_hz: float | None = None,
+        accel_bandwidth_hz: float | None = None,
+        synchronous: bool = False,
     ) -> None:
         """orientation: the IMU's in the robot frame (v_robot = orientation @
-        v_imu, see imu_orientation.py); None reports the sensor's own axes."""
+        v_imu, see imu_orientation.py); None reports the sensor's own axes.
+        mode: "ndof" (fused, the sensor's filters) or "amg" (raw, with these
+        bandwidths; see imu_modes.py). synchronous: get_data() reads the
+        sensor itself (one burst, ~2 ms on the bit-banged bus) instead of
+        taking a worker's sample, up to a sampling period old."""
+        self.mode, self.gyro_bandwidth, self.accel_bandwidth = imu_settings(
+            mode, gyro_bandwidth_hz, accel_bandwidth_hz
+        )
         self.sampling_freq = sampling_freq
         self.orientation = np.eye(3) if orientation is None else np.asarray(orientation)
         self.calibration = calibration
-        self.imu = _init_bno055()
+        self.imu = _init_bno055(self.mode)
         self.apply_calibration()
+        self.apply_bandwidths()
 
         # Spikes dropped since the walk last looked; it resets the count.
         self.rejected_samples = 0
@@ -119,8 +133,14 @@ class Imu:
         }
         self._register = bytes((DATA_REGISTER,))
         self._buffer = bytearray(DATA_LENGTH)
+        self.synchronous = synchronous
+        self._bad_samples = 0
+        self._measuring = True
+        self._last_mode_check = 0.0
+        self._recovering = Event()  # synchronous: recover() runs on its own thread
         self.imu_queue: Queue = Queue(maxsize=SAMPLE_QUEUE_SIZE)
-        Thread(target=self.imu_worker, daemon=True).start()
+        if not synchronous:
+            Thread(target=self.imu_worker, daemon=True).start()
 
     def apply_calibration(self) -> None:
         if self.calibration is not None:
@@ -133,13 +153,23 @@ class Imu:
             self.imu.offsets_gyroscope = self.calibration.gyroscope
             print(f"magnetometer calibration: {self.calibration.magnetometer}")
             self.imu.offsets_magnetometer = self.calibration.magnetometer
-            self.imu.mode = adafruit_bno055.NDOF_MODE
+            self.imu.mode = self.mode
             time.sleep(MODE_SETTLE_S)
         else:
             print("Imu is running uncalibrated")
 
+    def apply_bandwidths(self) -> None:
+        """The raw mode's filters (the driver goes through CONFIG mode and back)."""
+        if self.gyro_bandwidth is None:
+            return
+        self.imu.gyro_bandwidth = self.gyro_bandwidth
+        self.imu.accel_bandwidth = self.accel_bandwidth
+        time.sleep(MODE_SETTLE_S)
+        print(f"[IMU]: mode {self.mode:#x}, gyro bandwidth {self.imu.gyro_bandwidth:#x}, "
+              f"accelerometer {self.imu.accel_bandwidth:#x}")
+
     def recover(self) -> None:
-        """Put a BNO055 that has fallen out of NDOF mode back to work.
+        """Put a BNO055 that has fallen out of its mode back to work.
 
         After a reset (e.g. a supply dip) the sensor boots in CONFIG mode,
         has lost its offsets and the driver reads (None, None, None).
@@ -150,8 +180,9 @@ class Imu:
             time.sleep(MODE_SETTLE_S)
             self.imu.axis_remap = AXIS_REMAP_NONE
             self.apply_calibration()
-            self.imu.mode = adafruit_bno055.NDOF_MODE
+            self.imu.mode = self.mode
             time.sleep(MODE_SETTLE_S)
+            self.apply_bandwidths()
         except Exception as e:
             print("[IMU]: reconfiguration failed:", e)
 
@@ -165,65 +196,83 @@ class Imu:
             np.array((ax, ay, az)) * ACCELERO_SCALE,
         )
 
+    def _sample(self) -> dict[str, Any] | None:
+        """One reading in the robot's axes, or None: an I2C error, a sensor
+        out of its mode (recovered after RECOVER_AFTER_BAD_SAMPLES), a spike."""
+        s = time.time()
+        try:
+            if s - self._last_mode_check >= MODE_CHECK_PERIOD_S:
+                self._measuring = self.imu.mode == self.mode
+                self._last_mode_check = s
+            gyro, accelero = self.read_sample()
+        except Exception as e:
+            print("[IMU]:", e)
+            return None
+
+        # Out of its mode (e.g. reset by a supply dip) the sensor gives
+        # no data; never let that reach the policy.
+        if not self._measuring or not accelero.any():
+            self._last_mode_check = 0.0  # look again at the next sample
+            self._bad_samples += 1
+            if self._bad_samples == 1:
+                print("[IMU]: no data from the sensor")
+            if self._bad_samples % RECOVER_AFTER_BAD_SAMPLES == 0:
+                if self.synchronous:
+                    self._recovering.set()
+                    Thread(target=self._recover_in_background, daemon=True).start()
+                else:
+                    self.recover()
+            return None
+        if self._bad_samples:
+            print(f"[IMU]: data back after {self._bad_samples} bad samples")
+            self._bad_samples = 0
+
+        gyro = self.orientation @ gyro
+        accelero = self.orientation @ accelero
+
+        # Drop spikes; get_data() then keeps returning the last good
+        # sample.
+        if (
+            np.linalg.norm(gyro) > GYRO_MAX_NORM
+            or np.linalg.norm(accelero) > ACCELERO_MAX_NORM
+        ):
+            self.rejected_samples += 1
+            if self.printed_spikes < PRINTED_SPIKES:
+                self.printed_spikes += 1
+                print(f"[IMU]: rejected spike gyro={gyro} accelero={accelero}")
+            return None
+
+        return {
+            "gyro": gyro,
+            "accelero": accelero,
+            "t": s,  # time.time() when the sample was read
+        }
+
+    def _recover_in_background(self) -> None:
+        try:
+            self.recover()
+        finally:
+            self._last_mode_check = 0.0
+            self._recovering.clear()
+
     def imu_worker(self) -> None:
-        bad_samples = 0
-        measuring = True
-        last_mode_check = 0.0
         while True:
             s = time.time()
-            try:
-                if s - last_mode_check >= MODE_CHECK_PERIOD_S:
-                    measuring = self.imu.mode == adafruit_bno055.NDOF_MODE
-                    last_mode_check = s
-                gyro, accelero = self.read_sample()
-            except Exception as e:
-                print("[IMU]:", e)
-                continue
-
-            # Out of NDOF mode (e.g. reset by a supply dip) the sensor gives
-            # no data; never let that reach the policy.
-            if not measuring or not accelero.any():
-                last_mode_check = 0.0  # look again at the next sample
-                bad_samples += 1
-                if bad_samples == 1:
-                    print("[IMU]: no data from the sensor")
-                if bad_samples % RECOVER_AFTER_BAD_SAMPLES == 0:
-                    self.recover()
-                time.sleep(1 / self.sampling_freq)
-                continue
-            if bad_samples:
-                print(f"[IMU]: data back after {bad_samples} bad samples")
-                bad_samples = 0
-
-            gyro = self.orientation @ gyro
-            accelero = self.orientation @ accelero
-
-            # Drop spikes; get_data() then keeps returning the last good
-            # sample.
-            if (
-                np.linalg.norm(gyro) > GYRO_MAX_NORM
-                or np.linalg.norm(accelero) > ACCELERO_MAX_NORM
-            ):
-                self.rejected_samples += 1
-                if self.printed_spikes < PRINTED_SPIKES:
-                    self.printed_spikes += 1
-                    print(f"[IMU]: rejected spike gyro={gyro} accelero={accelero}")
-                time.sleep(1 / self.sampling_freq)
-                continue
-
-            data = {
-                "gyro": gyro,
-                "accelero": accelero,
-                "t": s,  # time.time() when the sample was read
-            }
-            # Replace a sample the walk hasn't taken: it gets the freshest.
-            with contextlib.suppress(Empty):
-                self.imu_queue.get_nowait()
-            self.imu_queue.put(data)
-            took = time.time() - s
-            time.sleep(max(0, 1 / self.sampling_freq - took))
+            data = self._sample()
+            if data is not None:
+                # Replace a sample the walk hasn't taken: it gets the freshest.
+                with contextlib.suppress(Empty):
+                    self.imu_queue.get_nowait()
+                self.imu_queue.put(data)
+            time.sleep(max(0, 1 / self.sampling_freq - (time.time() - s)))
 
     def get_data(self) -> dict[str, Any]:
+        if self.synchronous:
+            if not self._recovering.is_set():
+                data = self._sample()
+                if data is not None:
+                    self.last_imu_data = data
+            return self.last_imu_data
         with contextlib.suppress(Exception):
             self.last_imu_data = self.imu_queue.get(False)  # non blocking
 

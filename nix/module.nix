@@ -45,13 +45,17 @@ let
     "-i" (toString walk.pid.i)
     "-d" (toString walk.pid.d)
     "--pitch_bias" (toString walk.pitchBias)
+    "--imu_mode" walk.imu.mode
+    "--head_range" (toString walk.headRange)
   ]
+  ++ lib.optionals (walk.imu.mode == "amg") [ "--gyro_bandwidth" (toString walk.imu.gyroBandwidth) ]
   ++ lib.optionals (walk.cutoffFrequency != null) [ "--cutoff_frequency" (toString walk.cutoffFrequency) ]
   ++ lib.optionals (walk.telemetry.dir != null) [ "--telemetry_dir" walk.telemetry.dir ]
   ++ lib.optionals walk.commands [ "--commands" ]
   ++ walk.extraArgs);
 
-  hardwareGroups = [ "dialout" "i2c" "gpio" "audio" "input" ];
+  # video: /dev/vcio, the firmware mailbox the walk reads the Pi's undervoltage from
+  hardwareGroups = [ "dialout" "i2c" "gpio" "audio" "input" "video" ];
 
   controller = cfg.controller;
 
@@ -210,6 +214,19 @@ in
         description = "Low-pass action filter cutoff frequency (Hz). Null disables filtering.";
       };
 
+      nice = lib.mkOption {
+        type = lib.types.nullOr (lib.types.ints.between (-20) 19);
+        default = -5;
+        description = ''
+          The walk's nice value: a larger share of the CPU than other
+          processes', the kernel's own work (USB serial, I2C, Wi-Fi) at nice 0
+          or higher priority still served. Not SCHED_FIFO: at FIFO 20 canard's
+          servo reads took up to 80 ms (p99, 7 ms before), the kernel's USB
+          work behind the walk's threads (2026-10-28). At -5 canard's steps
+          were regular (0.08% over 25 ms in 11 min). Null leaves it at 0.
+        '';
+      };
+
       telemetry = {
         dir = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
@@ -227,6 +244,32 @@ in
           default = "30d";
           description = "How long recordings are kept (a systemd-tmpfiles age).";
         };
+      };
+
+      imu = {
+        mode = lib.mkOption {
+          type = lib.types.enum [ "ndof" "amg" ];
+          default = "amg";
+          description = ''
+            The BNO055's operating mode. "amg" reads the gyro and the
+            accelerometer raw, with the filters below: the policy's gyro is
+            then ~30 ms fresher than in the fused "ndof" (which the walk never
+            needed: it uses no orientation). With "ndof", run27 standing still
+            swayed at 2 Hz (0.29 rad/s); with "amg" it stood still (2026-10-21).
+          '';
+        };
+
+        gyroBandwidth = lib.mkOption {
+          type = lib.types.enum [ 12 23 32 47 64 116 230 523 ];
+          default = 116;
+          description = "Gyro low-pass bandwidth in Hz, in \"amg\" mode (mini_bdx_runtime/imu_modes.py).";
+        };
+      };
+
+      headRange = lib.mkOption {
+        type = lib.types.float;
+        default = 0.0;
+        description = "Share of the head's command range the right stick reaches: the range the model trained on (S9 0.5, S10 on 1.0), or 0 for a model never trained on head commands.";
       };
 
       commands = lib.mkOption {
@@ -307,11 +350,17 @@ in
       }
     ];
 
-    services.udev.extraRules = lib.mkIf hasServoBoard (''
-      SUBSYSTEM=="tty", ATTRS{idVendor}=="${servoBoard.vendorId}", ATTRS{idProduct}=="${servoBoard.productId}", SYMLINK+="${servoBoard.name}", TAG+="systemd"''
-      # (Re)start the walk whenever the board (re)appears.
-      + lib.optionalString walk.restart '', ENV{SYSTEMD_WANTS}+="open-duck-walk.service"''
-      + "\n");
+    services.udev.extraRules = lib.mkMerge [
+      (lib.mkIf hasServoBoard (''
+        SUBSYSTEM=="tty", ATTRS{idVendor}=="${servoBoard.vendorId}", ATTRS{idProduct}=="${servoBoard.productId}", SYMLINK+="${servoBoard.name}", TAG+="systemd"''
+        # (Re)start the walk whenever the board (re)appears.
+        + lib.optionalString walk.restart '', ENV{SYSTEMD_WANTS}+="open-duck-walk.service"''
+        + "\n"))
+      # The firmware's throttled / undervoltage state (pi_power.py), root-only by default.
+      ''
+        KERNEL=="vcio", GROUP="video", MODE="0660"
+      ''
+    ];
 
     users.users.${walk.user} = lib.mkIf (walk.user == "open-duck") {
       isSystemUser = true;
@@ -371,6 +420,7 @@ in
         # ALSA then logs an "underrun occurred" every ~80 ms (~1500 journal
         # lines in 2 min on a Pi Zero 2 W). No speaker, no sound card.
         ++ lib.optional (!speakerEnabled) "SDL_AUDIODRIVER=dummy";
+        Nice = lib.mkIf (walk.nice != null) walk.nice;
         # The walk only cleans up (peripherals, "TURNING OFF") on
         # KeyboardInterrupt. On SIGTERM it ignored the stop, and systemd
         # SIGKILLed it after the 90 s stop timeout.

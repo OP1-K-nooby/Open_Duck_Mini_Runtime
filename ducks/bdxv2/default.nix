@@ -5,6 +5,8 @@
 {
   networking.hostName = "bdxv2";
   duck.user = "bdxv2";
+  # Its journal in the same local time as the Mac it's driven from.
+  time.timeZone = "Indian/Reunion";
 
   # Wi-Fi networks, most preferred first; each one's passphrase goes in
   # wireless.env on the firmware partition, as psk_<ssid> (see nix/wifi.nix).

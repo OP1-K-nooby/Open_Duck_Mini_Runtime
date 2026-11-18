@@ -1,4 +1,5 @@
 import contextlib
+import math
 import time
 from queue import Queue
 from threading import Thread
@@ -25,6 +26,9 @@ HEAD_ROLL_RANGE = [-0.5, 0.5]
 NECK_PITCH_COMMAND = (-0.34, 1.1)
 HEAD_PITCH_COMMAND = (-0.78, 0.78)
 HEAD_YAW_COMMAND = (-1.5, 1.5)
+# The gaze, neck_pitch + head_pitch (their axes parallel; 0 level, up
+# positive): 60 degrees down to 60 up. The joints alone reach -64 to +108.
+GAZE_COMMAND = (-math.pi / 3, math.pi / 3)
 
 # Raw pygame (SDL evdev backend) axis/button indices per controller family.
 # Buttons are named after their Xbox position (A = bottom face button, ...).
@@ -77,15 +81,19 @@ def trigger_yaw(left_trigger: float, right_trigger: float) -> float:
 
 def head_command(r_y: float, r_x: float, head_range: float) -> tuple[float, float, float, float]:
     """Right stick (deadzoned, -1..1, up and left positive) to (neck_pitch,
-    head_pitch, head_yaw, head_roll) rad. Pitch moves the neck and the head
-    together, reaching both stops at a full push. head_range scales it to the
-    share of the range the model trained on; 0 keeps the head still."""
+    head_pitch, head_yaw, head_roll) rad. Up and down set the gaze, to 60
+    degrees either way at a full push, split between the neck and the head as
+    their stops on that side are (Open_Duck_Playground joystick.gaze_pose).
+    head_range scales it to the share of the range the model trained on; 0
+    keeps the head still."""
     neck_lo, neck_hi = NECK_PITCH_COMMAND
     pitch_lo, pitch_hi = HEAD_PITCH_COMMAND
     yaw_lo, yaw_hi = HEAD_YAW_COMMAND
     up = r_y >= 0
-    neck = abs(r_y) * (neck_hi if up else neck_lo)
-    pitch = abs(r_y) * (pitch_hi if up else pitch_lo)
+    neck_end, pitch_end = (neck_hi, pitch_hi) if up else (neck_lo, pitch_lo)
+    gaze = abs(r_y) * (GAZE_COMMAND[1] if up else -GAZE_COMMAND[0])
+    k = gaze / abs(neck_end + pitch_end)
+    neck, pitch = k * neck_end, k * pitch_end
     yaw = abs(r_x) * (yaw_hi if r_x >= 0 else yaw_lo)
     return (neck * head_range, pitch * head_range, yaw * head_range, 0.0)
 

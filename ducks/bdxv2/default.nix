@@ -50,11 +50,10 @@
     # late stops and reversals 0% falls, no rocking; head error 0.048 rad at
     # full range, falls 1.6%, moving 0.086 m/s; forward 0.103, half commands
     # 0.043, sidesteps 0.045 / 0.053; standing jitter 0.013; leg torque rms
-    # 0.96 N.m. Trained on the full head range, here at canard's half for a
-    # first try. Untried on the real duck: soft stops first, someone ready to
-    # catch it.
+    # 0.96 N.m. The head on its full range, as trained (S4 on). Untried on
+    # the real duck: soft stops first, someone ready to catch it.
     onnxModelPath = ./bdxv2_walk_3.onnx;
-    headRange = 0.5;
+    headRange = 1.0;
 
     # canard_walk_13 trained on in bdxv2's body (Open_Duck_Playground
     # a0ce97a, robots/bdxv2.toml: 2.130 kg, canard's bought parts, its prints

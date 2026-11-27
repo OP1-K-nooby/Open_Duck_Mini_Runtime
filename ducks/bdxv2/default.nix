@@ -43,7 +43,21 @@
     # 1.2% with the IMU 60 ms late (6.5%) but 10% rocking (0); reversals 5%
     # (0%); forward 0.127 (0.113); leg torque rms 0.99 N.m (1.06). Untried on
     # the real duck: soft stops first, someone ready to catch it.
-    onnxModelPath = ./bdxv2_walk_2.onnx;
+    # onnxModelPath = ./bdxv2_walk_2.onnx;
+
+    # canard_head from scratch in bdxv2's body, the head on commands from S0,
+    # the gaze 60 degrees down to 60 up (Open_Duck_Playground 8747b47: each
+    # stage judged in its own noise and delays; cur_bdxhd2's S0 at 129.8M,
+    # cur_bdxhd3 S1-S5, S5 failed on the terrain and sidesteps; S6-S9
+    # ungated, cur_bdxhd3s6's S9 at 60.3M). In its sim: real terrain 17/180,
+    # all 25/180; catch steps pushed standing still 38%, p50 0.68 m/s; stops,
+    # late stops and reversals 0% falls, no rocking; head error 0.048 rad at
+    # full range, falls 1.6%, moving 0.086 m/s; forward 0.103, half commands
+    # 0.043, sidesteps 0.045 / 0.053; standing jitter 0.013; leg torque rms
+    # 0.96 N.m. The head on its full range, as trained (S4 on). Untried on
+    # the real duck: soft stops first, someone ready to catch it.
+    onnxModelPath = ./bdxv2_walk_3.onnx;
+    headRange = 1.0;
 
     # canard_walk_13 trained on in bdxv2's body (Open_Duck_Playground
     # a0ce97a, robots/bdxv2.toml: 2.130 kg, canard's bought parts, its prints

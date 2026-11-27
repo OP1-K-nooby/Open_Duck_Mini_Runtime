@@ -1,3 +1,4 @@
+import math
 import sys
 import types
 
@@ -64,12 +65,16 @@ def test_a_model_without_head_commands_keeps_the_head_still():
     assert head_command(1.0, -1.0, 0.0) == (0.0, 0.0, 0.0, 0.0)
 
 
-def test_stick_up_raises_neck_and_head_to_their_stops_together():
-    # Open_Duck_Playground's robots/canard.toml [commands]
-    assert head_command(1.0, 0.0, 1.0) == pytest.approx((1.1, 0.78, 0.0, 0.0))
-    assert head_command(-1.0, 0.0, 1.0) == pytest.approx((-0.34, -0.78, 0.0, 0.0))
+def test_stick_up_and_down_set_the_gaze_60_degrees_either_way():
+    # Open_Duck_Playground's robots/canard.toml [commands] gaze: neck + head
+    # pitch, split as their stops on that side are (joystick.gaze_pose)
+    up, down = head_command(1.0, 0.0, 1.0), head_command(-1.0, 0.0, 1.0)
+    assert up[0] + up[1] == pytest.approx(math.pi / 3)
+    assert down[0] + down[1] == pytest.approx(-math.pi / 3)
+    assert up[:2] == pytest.approx((1.1 / 1.88 * math.pi / 3, 0.78 / 1.88 * math.pi / 3))
+    assert down[:2] == pytest.approx((-0.34 / 1.12 * math.pi / 3, -0.78 / 1.12 * math.pi / 3))
     neck, pitch, _, _ = head_command(0.5, 0.0, 1.0)
-    assert neck == pytest.approx(0.55) and pitch == pytest.approx(0.39)
+    assert (neck, pitch) == pytest.approx((up[0] / 2, up[1] / 2))
 
 
 def test_stick_left_turns_the_head_left():
@@ -80,4 +85,5 @@ def test_stick_left_turns_the_head_left():
 
 def test_the_range_factor_scales_every_axis():
     # S9 trains on half the range: the sticks must not leave it
-    assert head_command(1.0, 1.0, 0.5) == pytest.approx((0.55, 0.39, 0.75, 0.0))
+    full = head_command(1.0, 1.0, 1.0)
+    assert head_command(1.0, 1.0, 0.5) == pytest.approx(tuple(0.5 * x for x in full))

@@ -1,6 +1,6 @@
 """Bring-up for the OLED eyes (mini_bdx_runtime/oled_eyes.py): finds the
 screens on the bus, then cycles the eyes' expressions, in every style (or the
-one given), until Ctrl-C.
+one given), then the expressions, until Ctrl-C.
 
 Stop the walk first (it owns the screens when oled_eyes is on):
     sudo systemctl stop open-duck-walk
@@ -19,6 +19,7 @@ from mini_bdx_runtime.oled_eyes import (
     DEFAULT_BUS,
     DEFAULT_LEFT_ADDRESS,
     DEFAULT_RIGHT_ADDRESS,
+    EXPRESSIONS,
     I2C_SLAVE,
     STYLES,
     EyeState,
@@ -94,6 +95,11 @@ def main() -> None:
                     print(label)
                     eyes.force(state)
                     time.sleep(STEP_S)
+            eyes.force(None)
+            for expression in EXPRESSIONS:
+                print(f"expression {expression}")
+                eyes.show_expression(expression, STEP_S)
+                time.sleep(STEP_S)
             print("walk behaviour: random blinks, gaze going round")
             eyes.force(None)
             start = time.time()

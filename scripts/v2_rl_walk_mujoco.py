@@ -488,6 +488,13 @@ class RLWalk:
                         self.antennas.set_position_left(right_trigger)
                         self.antennas.set_position_right(left_trigger)
 
+                    # D-pad left/right: the OLED eyes' previous/next style.
+                    if self.duck_config.oled_eyes:
+                        if self.buttons.dpad_right.triggered:
+                            self.oled_eyes.next_style(1)
+                        if self.buttons.dpad_left.triggered:
+                            self.oled_eyes.next_style(-1)
+
                     # RB (R1): marks the telemetry.
                     if self.buttons.RB.triggered and self.telemetry is not None:
                         self.markers += 1

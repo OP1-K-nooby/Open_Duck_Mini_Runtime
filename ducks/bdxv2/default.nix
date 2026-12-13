@@ -15,8 +15,12 @@
   # its journal a new directory) on every boot.
   environment.etc.machine-id.text = "1798b7897f922e6449fc281238e977e0\n";
 
-  # Two SSD1306 OLEDs as eyes (mini_bdx_runtime/oled_eyes.py) on BSC0, GPIO
-  # 0/1 (header pins 27/28), away from the IMU's bit-banged bus on 2/3. On a
+  # Two SSD1306 OLEDs as eyes (mini_bdx_runtime/oled_eyes.py, which has the
+  # module reference, the wiring and the address change): 0.96" 128x64 I2C
+  # modules (JMD0.96D-1), VCC on 3.3 V (pin 1), GND, SDA on pin 27, SCL on
+  # pin 28, both in parallel; the right eye moved to 0x3D (its 0x78/0x7A
+  # resistor on 0x7A). On BSC0, GPIO 0/1, away from the IMU's bit-banged
+  # bus on 2/3. On a
   # Pi that isn't a Compute Module, i2c_vc is how BSC0 reaches those pins
   # (the i2c0 overlay's README): it shows up as /dev/i2c-0. 400 kHz: a frame
   # is ~1 KB per screen.

@@ -1,10 +1,12 @@
 """Bring-up for the OLED eyes (mini_bdx_runtime/oled_eyes.py): finds the
-screens on the bus, then cycles the eyes' expressions until Ctrl-C.
+screens on the bus, then cycles the eyes' expressions, in every style (or the
+one given), until Ctrl-C.
 
 Stop the walk first (it owns the screens when oled_eyes is on):
     sudo systemctl stop open-duck-walk
     open-duck-oled-eyes-test            # bus 0, 0x3c left, 0x3d right
     open-duck-oled-eyes-test --scan     # only list what answers on the bus
+    open-duck-oled-eyes-test --style cartoon
 """
 
 import argparse
@@ -18,6 +20,7 @@ from mini_bdx_runtime.oled_eyes import (
     DEFAULT_LEFT_ADDRESS,
     DEFAULT_RIGHT_ADDRESS,
     I2C_SLAVE,
+    STYLES,
     EyeState,
     OledEyes,
     parse_address,
@@ -53,6 +56,7 @@ def main() -> None:
     parser.add_argument("--right", type=parse_address, default=DEFAULT_RIGHT_ADDRESS)
     parser.add_argument("--rotate-180", action="store_true")
     parser.add_argument("--scan", action="store_true", help="only scan the bus")
+    parser.add_argument("--style", choices=list(STYLES), help="only this style")
     args = parser.parse_args()
 
     if not os.path.exists(f"/dev/i2c-{args.bus}"):
@@ -69,6 +73,7 @@ def main() -> None:
         return
 
     eyes = OledEyes(args.bus, args.left, args.right, rotate_180=args.rotate_180)
+    styles = [args.style] if args.style else list(STYLES)
     steps = [
         ("open, looking ahead", EyeState()),
         ("looking to the duck's left", EyeState(gaze_x=1.0)),
@@ -80,10 +85,15 @@ def main() -> None:
     ]
     try:
         while True:
-            for label, state in steps:
-                print(label)
-                eyes.force(state)
-                time.sleep(STEP_S)
+            for style in styles:
+                # Bypasses next_style() so the test doesn't overwrite the
+                # style saved from the D-pad.
+                eyes.style = style
+                print(f"== {style}")
+                for label, state in steps:
+                    print(label)
+                    eyes.force(state)
+                    time.sleep(STEP_S)
             print("walk behaviour: random blinks, gaze going round")
             eyes.force(None)
             start = time.time()

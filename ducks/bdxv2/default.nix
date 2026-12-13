@@ -15,6 +15,13 @@
   # its journal a new directory) on every boot.
   environment.etc.machine-id.text = "1798b7897f922e6449fc281238e977e0\n";
 
+  # Two SSD1306 OLEDs as eyes (mini_bdx_runtime/oled_eyes.py) on BSC0, GPIO
+  # 0/1 (header pins 27/28), away from the IMU's bit-banged bus on 2/3. On a
+  # Pi that isn't a Compute Module, i2c_vc is how BSC0 reaches those pins
+  # (the i2c0 overlay's README): it shows up as /dev/i2c-0. 400 kHz: a frame
+  # is ~1 KB per screen.
+  duck.firmwareConfig = [ "dtparam=i2c_vc=on" "dtparam=i2c_vc_baudrate=400000" ];
+
   # The PS5 DualSense; bonded on first boot (hold Create + PS), then reconnects
   # on its own.
   services.open-duck.controller.address = "AC:36:1B:87:2A:2D";

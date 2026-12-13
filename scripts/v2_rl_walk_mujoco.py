@@ -14,6 +14,7 @@ from mini_bdx_runtime.command_ramp import HEAD_SLEW_RATES, CommandRamp
 from mini_bdx_runtime.duck_config import DuckConfig
 from mini_bdx_runtime.eyes import Eyes
 from mini_bdx_runtime.feet_contacts import FeetContacts
+from mini_bdx_runtime import oled_eyes
 from mini_bdx_runtime.onnx_infer import OnnxInfer
 from mini_bdx_runtime.parallel_reads import ParallelReads
 from mini_bdx_runtime.poly_reference_motion import PolyReferenceMotion
@@ -241,6 +242,8 @@ class RLWalk:
             self.sounds = Sounds(volume=1.0, sound_directory=ASSETS_DIR)
         if self.duck_config.antennas:
             self.antennas = Antennas()
+        if self.duck_config.oled_eyes:
+            self.oled_eyes = oled_eyes.from_config(self.duck_config.oled_eyes_config)
 
     def read_servos(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         """(rad, rad/s) or Nones."""
@@ -499,6 +502,8 @@ class RLWalk:
                             print("UNPAUSE")
 
                 if self.paused:
+                    if self.duck_config.oled_eyes:
+                        self.oled_eyes.update(True, self.last_commands[3:7])
                     time.sleep(PAUSE_POLL_S)
                     self.reset_stats()
                     self.command_ramp.reset()
@@ -518,6 +523,10 @@ class RLWalk:
                 if obs is None:
                     self.stats_obs_failures += 1
                     continue
+                if self.duck_config.oled_eyes:
+                    # obs[5]: the accelerometer's z, robot frame (OBS_LAYOUT),
+                    # for the eyes to tell a fall.
+                    self.oled_eyes.update(False, self.last_commands[3:7], float(obs[5]))
 
                 self.stats_max_gyro = max(self.stats_max_gyro, float(np.linalg.norm(obs[0:3])))
                 self.stats_max_accelero = max(
@@ -632,6 +641,8 @@ class RLWalk:
                 self.antennas.stop()
             if self.duck_config.eyes:
                 self.eyes.stop()
+            if self.duck_config.oled_eyes:
+                self.oled_eyes.stop()
             if self.duck_config.projector:
                 self.projector.stop()
             self.feet_contacts.stop()

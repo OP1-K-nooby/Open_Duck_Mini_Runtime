@@ -38,11 +38,15 @@ loop just hands over its state with update() and never waits on the bus. A
 screen that is missing or stops answering is retried every few seconds and
 never stops the walk.
 
-Four styles (STYLES), switched with the D-pad's left/right during the walk
-and remembered in ~/.oled_eyes_style: "robot", a filled rounded block that
-moves as a whole; "cartoon", "realistic" and "anime", whole eyes whose
-iris/pupil looks around inside the eye and whose upper lid comes down to
-blink and when paused.
+Styles (STYLES), switched with the D-pad's left/right during the walk and
+remembered in ~/.oled_eyes_style: "robot", a filled rounded block that moves
+as a whole; "cartoon", "realistic", "anime", "anime_xl", "puppy",
+"determined" and "pixel", whole eyes whose iris/pupil looks around inside
+the eye and whose upper lid comes down to blink and when paused.
+
+Expressions (EXPRESSIONS) show for a few seconds over any style: "love"
+(beating hearts, square button), "happy" (^ ^, circle button), and "dizzy"
+(a turning spiral) on their own after getting back up from a fall.
 """
 
 from __future__ import annotations
@@ -330,12 +334,165 @@ def lash_line(y0: float) -> np.ndarray:
     )
 
 
+def lowered(
+    eye: np.ndarray,
+    state: EyeState,
+    top: float,
+    bottom: float,
+    curve: float = 4.0,
+    line: bool = True,
+) -> np.ndarray:
+    """`eye` with the upper lid lowered to `state.openness` between rows
+    `top` and `bottom` (its edge bowed down by `curve` at the middle), the
+    lid's rim drawn as a 2 px line."""
+    if state.openness >= 1.0:
+        return eye
+    x = (_XS - CX) / (WIDTH / 2)
+    edge = top + (1 - state.openness) * (bottom - top) + curve * (1 - x * x)
+    out = eye & (edge <= _YS)
+    if line:
+        out |= (edge <= _YS) & (edge + 2 > _YS) & (np.abs(_XS - CX) <= LID_HALF_WIDTH + 4)
+    return out
+
+
+def long_lashes(y0: float) -> np.ndarray:
+    """The XL lash line: wider, two flicks at the outer corner."""
+    x = (_XS - CX) / 40
+    c = y0 + 5 * x * x
+    m = (np.abs(_XS - CX) <= 44) & (c - 2 <= _YS) & (c + 2 >= _YS)
+    dx = _XS - CX
+    m |= (dx > 34) & (dx < 56) & (np.abs(_YS - (c - (dx - 34) * 0.45)) <= 1.6)
+    m |= (dx > 40) & (dx < 52) & (np.abs(_YS - (c + 3 - (dx - 40) * 0.3)) <= 1.0)
+    return m
+
+
+def draw_anime_xl(state: EyeState) -> np.ndarray:
+    """"anime" at full height: a round iris 60 px across, three highlights,
+    a shaded iris, longer lashes."""
+    if state.fallen:
+        return cross(CX, CY + 3, 50, 8) | long_lashes(1)
+    px, py = CX + state.gaze_x * 26, CY + 3 - state.gaze_y * 2
+    iris = ((_XS - px) / 30) ** 2 + ((_YS - py) / 30) ** 2 <= 1
+    inner = ((_XS - px) / 23) ** 2 + ((_YS - py) / 23) ** 2 <= 1
+    pupil = ((_XS - px) / 10) ** 2 + ((_YS - py + 1) / 12) ** 2 <= 1
+    eye = iris & ~inner
+    # The iris dithered: denser below, as lit from above.
+    shade = inner & ~pupil
+    eye |= shade & (py + 3 < _YS) & ((_XS + _YS) % 3 == 0)
+    eye |= shade & (py + 3 >= _YS) & ((_XS + _YS) % 5 == 0)
+    eye |= disk(px - 10, py - 11, 8) | disk(px + 11, py + 10, 4) | disk(px - 15, py + 4, 2)
+    eye &= _YS >= 4
+    if state.openness >= 1.0:
+        return eye | long_lashes(1)
+    lash_y = 3 + (1 - state.openness) * 58
+    return lowered(eye, state, 3, 63, line=False) | long_lashes(lash_y)
+
+
+def draw_puppy(state: EyeState) -> np.ndarray:
+    """A white oval almost filled by a huge pupil, three highlights."""
+    a, b = 60.0, 31.0
+    white = ellipse(a, b)
+    if state.fallen:
+        return white & ~cross(CX, CY, 36, 7)
+    px, py = CX + state.gaze_x * 20, CY - state.gaze_y * 4
+    pupil = ((_XS - px) / 26) ** 2 + ((_YS - py) / 27) ** 2 <= 1
+    eye = white & ~pupil
+    eye |= disk(px - 9, py - 10, 8) | disk(px + 10, py + 9, 4) | disk(px + 13, py - 12, 2.5)
+    return lowered(eye, state, CY - b, CY + b)
+
+
+# The determined brow's slant, px down per px toward the nose.
+BROW_SLOPE = 0.32
+
+
+def draw_determined(state: EyeState) -> np.ndarray:
+    """The cartoon eye under a brow slanting down to the nose."""
+    a, b = 58.0, 28.0
+    white = ellipse(a, b)
+    if state.fallen:
+        return white & ~cross(CX, CY, 34, 7)
+    px, py = CX + state.gaze_x * 28, CY - state.gaze_y * 8
+    eye = white & ~disk(px, py + 4, 14)
+    eye |= disk(px - 5, py - 1, 4)
+    # Drawn for the duck's left eye: the nose is toward the screen's left.
+    brow = CY - 8 - BROW_SLOPE * (_XS - CX)
+    eye &= brow <= _YS
+    eye |= (brow <= _YS) & (brow + 3 > _YS) & (np.abs(_XS - CX) <= 60)
+    return lowered(eye, state, CY - b, CY + b)
+
+
+# The pixel eye: a 16x8 grid of 8 px blocks.
+PIXEL = 8
+
+
+def draw_pixel(state: EyeState) -> np.ndarray:
+    """An 8-bit eye in big blocks."""
+    grid = np.zeros((HEIGHT // PIXEL, WIDTH // PIXEL), dtype=bool)
+    if state.fallen:
+        for i in range(6):
+            grid[1 + i, 5 + i] = grid[1 + i, 10 - i] = True
+    else:
+        grid[1:7, 3:13] = True
+        grid[0, 5:11] = grid[7, 5:11] = True
+        gx = round(7.5 + state.gaze_x * 2.5)
+        gy = round(3.5 - state.gaze_y * 1.5)
+        grid[gy : gy + 2, gx - 1 : gx + 1] = False
+        rows = max(1, round(grid.shape[0] * state.openness))
+        grid[: grid.shape[0] - rows] = False
+    return np.kron(grid, np.ones((PIXEL, PIXEL), dtype=bool)).astype(bool)
+
+
+# ---- expressions: shown for a few seconds over any style ----
+
+
+def draw_love(t: float) -> np.ndarray:
+    """A heart beating at ~1.5 Hz."""
+    k = 26 * (1 + 0.08 * math.sin(2 * math.pi * 1.5 * t))
+    x = (_XS - CX) / k
+    y = -(_YS - CY - 2) / k
+    return (x * x + y * y - 1) ** 3 - x * x * y**3 <= 0
+
+
+def draw_happy(t: float) -> np.ndarray:
+    """^ ^: an arch, bobbing up and down."""
+    cy = CY + 18 - 2 * abs(math.sin(2 * math.pi * 1.0 * t))
+    r = np.hypot(_XS - CX, _YS - cy)
+    return (r >= 26) & (r <= 33) & (cy - 4 > _YS)
+
+
+def draw_dizzy(t: float) -> np.ndarray:
+    """A spiral turning."""
+    r = np.hypot(_XS - CX, _YS - CY)
+    theta = np.arctan2(_YS - CY, _XS - CX) + 2 * math.pi * 0.8 * t
+    return (r <= 30) & (np.abs(((r - 4.2 * theta) % 13.2) - 6.6) < 2.2)
+
+
+EXPRESSIONS = {
+    "love": draw_love,
+    "happy": draw_happy,
+    "dizzy": draw_dizzy,
+}
+# How long a button's expression shows, s.
+EXPRESSION_S = 3.0
+# Dizzy after getting back up from a fall, s.
+DIZZY_AFTER_FALL_S = 3.0
+
+
+def draw_expression(name: str, t: float, mirrored: bool = False) -> np.ndarray:
+    img = EXPRESSIONS[name](t)
+    return img[:, ::-1] if mirrored else img
+
+
 # In the order the D-pad cycles through them.
 STYLES = {
     "robot": draw_robot,
     "cartoon": draw_cartoon,
     "realistic": draw_realistic,
     "anime": draw_anime,
+    "anime_xl": draw_anime_xl,
+    "puppy": draw_puppy,
+    "determined": draw_determined,
+    "pixel": draw_pixel,
 }
 DEFAULT_STYLE = "robot"
 # The last style chosen with the D-pad, kept across walk restarts and reboots
@@ -382,6 +539,8 @@ class OledEyes:
         self._low_since: float | None = None
         self._high_since: float | None = None
         self._forced: EyeState | None = None
+        self._expression: str | None = None
+        self._expression_until = 0.0
 
         self._next_blink = time.time() + random.uniform(BLINK_MIN_S, BLINK_MAX_S)
         self._stop_event = Event()
@@ -422,6 +581,10 @@ class OledEyes:
             if self._high_since is None:
                 self._high_since = now
             if now - self._high_since >= UPRIGHT_AFTER_S:
+                if self._fallen:
+                    # Back up: dizzy for a moment.
+                    self._expression = "dizzy"
+                    self._expression_until = now + DIZZY_AFTER_FALL_S
                 self._fallen = False
         else:
             self._low_since = None
@@ -445,6 +608,22 @@ class OledEyes:
         except OSError as err:
             print(f"[eyes] couldn't save the style to {STYLE_FILE}: {err}")
         return style
+
+    def show_expression(self, name: str, seconds: float = EXPRESSION_S) -> None:
+        """Show an expression (EXPRESSIONS) over the style for `seconds`; a
+        fall still shows the fallen eyes."""
+        if name not in EXPRESSIONS:
+            raise ValueError(f"unknown expression {name!r} ({', '.join(EXPRESSIONS)})")
+        with self._lock:
+            self._expression = name
+            self._expression_until = time.time() + seconds
+        print(f"[eyes] expression {name}")
+
+    def _current_expression(self, now: float) -> str | None:
+        with self._lock:
+            if self._fallen or self._forced is not None or now >= self._expression_until:
+                return None
+            return self._expression
 
     def force(self, state: EyeState | None) -> None:
         """Show this state instead of the walk's (bring-up tests); None to
@@ -507,6 +686,7 @@ class OledEyes:
         while not self._stop_event.is_set():
             start = time.time()
             state = self._state(start)
+            expression = self._current_expression(start)
             with self._lock:
                 style = self.style
             # The gaze moves both eyes the same way, as eyes do; the right one
@@ -515,7 +695,11 @@ class OledEyes:
                 screen = self._screen(side, start)
                 if screen is None:
                     continue
-                frame = pack(draw_eye(state, style, mirrored=side == "right"))
+                mirrored = side == "right"
+                if expression is not None:
+                    frame = pack(draw_expression(expression, start, mirrored))
+                else:
+                    frame = pack(draw_eye(state, style, mirrored))
                 if frame == self.last_frame[side]:
                     continue
                 try:

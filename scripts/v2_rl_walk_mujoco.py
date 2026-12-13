@@ -484,6 +484,14 @@ class RLWalk:
                     if self.buttons.B.triggered and self.duck_config.speaker:
                         self.sounds.play_random_sound()
 
+                    # Square / circle, when the projector / speaker don't
+                    # have them: the eyes' expressions.
+                    if self.duck_config.oled_eyes:
+                        if self.buttons.X.triggered and not self.duck_config.projector:
+                            self.oled_eyes.show_expression("love")
+                        if self.buttons.B.triggered and not self.duck_config.speaker:
+                            self.oled_eyes.show_expression("happy")
+
                     if self.duck_config.antennas:
                         self.antennas.set_position_left(right_trigger)
                         self.antennas.set_position_right(left_trigger)

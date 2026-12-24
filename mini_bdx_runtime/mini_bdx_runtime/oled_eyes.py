@@ -541,6 +541,8 @@ class OledEyes:
         self._forced: EyeState | None = None
         self._expression: str | None = None
         self._expression_until = 0.0
+        # Chosen with the D-pad, not yet written to STYLE_FILE.
+        self._unsaved_style: str | None = None
 
         self._next_blink = time.time() + random.uniform(BLINK_MIN_S, BLINK_MAX_S)
         self._stop_event = Event()
@@ -596,17 +598,16 @@ class OledEyes:
             return self._fallen
 
     def next_style(self, step: int = 1) -> str:
-        """Switch to the next (or, step=-1, previous) style and remember it."""
+        """Switch to the next (or, step=-1, previous) style and remember it.
+
+        The display thread writes it to STYLE_FILE: written from here, the SD
+        card froze the walk loop for 0.44 s and 0.64 s (bdxv2, 2026-12-24)."""
         names = list(STYLES)
         with self._lock:
             self.style = names[(names.index(self.style) + step) % len(names)]
             style = self.style
+            self._unsaved_style = style
         print(f"[eyes] style {style}")
-        try:
-            with open(STYLE_FILE, "w") as f:
-                f.write(style + "\n")
-        except OSError as err:
-            print(f"[eyes] couldn't save the style to {STYLE_FILE}: {err}")
         return style
 
     def show_expression(self, name: str, seconds: float = EXPRESSION_S) -> None:
@@ -648,6 +649,19 @@ class OledEyes:
             k = (now - self._next_blink) / BLINK_S
             openness *= abs(1 - 2 * k)
         return EyeState(gaze_x=gx, gaze_y=gy, openness=openness)
+
+    def _save_style(self) -> None:
+        """Write the style chosen with the D-pad, if any, outside the lock:
+        update() takes it at every step of the walk."""
+        with self._lock:
+            style, self._unsaved_style = self._unsaved_style, None
+        if style is None:
+            return
+        try:
+            with open(STYLE_FILE, "w") as f:
+                f.write(style + "\n")
+        except OSError as err:
+            print(f"[eyes] couldn't save the style to {STYLE_FILE}: {err}")
 
     def _screen(self, side: str, now: float) -> Ssd1306 | None:
         screen = self.screens[side]
@@ -707,7 +721,11 @@ class OledEyes:
                     self.last_frame[side] = frame
                 except OSError as err:
                     self._drop(side, err, start)
+            # After drawing, so that the new style shows before a slow write.
+            self._save_style()
             self._stop_event.wait(max(0.0, self.period - (time.time() - start)))
+        # A style chosen since the last frame.
+        self._save_style()
 
     def stop(self) -> None:
         self._stop_event.set()

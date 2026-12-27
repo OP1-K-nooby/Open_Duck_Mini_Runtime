@@ -6,7 +6,7 @@
         "gyroscope": [1, -1, 0],
         "magnetometer": [0, 0, 0]
     },
-    "phase_frequency_factor_offset": 0.0,
+    "phase_frequency_factor_offset": 0.2,
     "expression_features": {
         "eyes": false,
         "projector": false,
